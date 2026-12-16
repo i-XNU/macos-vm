@@ -19,6 +19,7 @@
 #include "hw/arm/apple-silicon/mem.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
+#include "hw/block/apple-silicon/ans.h"
 #include "hw/char/apple_uart.h"
 #include "hw/core/qdev-properties.h"
 #include "qapi/error.h"
@@ -28,8 +29,12 @@
 #include "qemu/guest-random.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
+#include "qemu/uuid.h"
 #include "system/address-spaces.h"
+#include "system/block-backend-global-state.h"
+#include "system/block-backend-io.h"
 #include "system/memory_cached.h"
+#include "system/reset.h"
 #include "system/system.h"
 #include "system/tcg.h"
 #include "target/arm/arm-powerctl.h"
@@ -46,6 +51,7 @@
 #define MAC_CPU_REGISTERS      0x210000000ULL
 #define MAC_PAGE_SHIFT         14
 #define MAC_PAGE_SIZE          (1U << MAC_PAGE_SHIFT)
+#define MAC_ANS_CARVEOUT_SIZE  (18 * MiB)
 /* The shared boot args helper selects revision 2 for build majors below 17. */
 #define MAC_BOOT_ARGS_BUILD_VERSION (14U << 16)
 
@@ -75,6 +81,16 @@ struct MacMachineState {
     Notifier        init_done;
     uint32_t        board_id;
     char*           trustcache_filename;
+    /*
+     * The drive ID names a QEMU block backend. Keep the ANS device
+     * so the machine can start its I/O processor after a cold reset.
+     */
+    char*           internal_drive;
+    SysBusDevice*   internal_ans;
+    /* The UUID selects a volume. The name selects a snapshot on it. */
+    char*           root_volume_uuid;
+    char*           system_root_hash;
+    char*           root_snapshot;
     bool            development_ramdisk;
 };
 
@@ -154,6 +170,8 @@ typedef struct MacModel {
  */
 static const MacModel mac_models[] = {
     { "Macmini9,1",     "J274",  "m1",      0x22, &mac_t8103_board },
+    { "MacBookPro17,1", "J293",  "m1",      0x24, &mac_t8103_board },
+    { "MacBookAir10,1", "J313",  "m1",      0x26, &mac_t8103_board },
     { "MacBookPro18,3", "J314s", "m1pro",   0x08, &mac_t6000_board },
     { "MacBookPro18,1", "J316s", "m1pro",   0x0a, &mac_t6000_board },
     { "MacBookPro18,4", "J314c", "m1max",   0x08, &mac_t6001_board },
@@ -471,6 +489,96 @@ static void mac_boot_nonce_init(AppleDTNode* chosen) {
     apple_dt_set_prop(manifest, "BNCH", length, digest);
 }
 
+/* Match the SystemVolume payload to the release used by each board. */
+static const char* mac_system_volume_digest(const MacMachineState* s) {
+    /*
+     * Each digest covers the complete .root_hash file from one IPSW.
+     * A single chip can ship in Macs that use different builds, so the
+     * board ID also matters when selecting the expected file.
+     */
+    static const char big_sur_sha384[]         =
+        "edc4fa8052afe0c68cd5dc8b1d7312f58f8de5c8429333dd"
+        "3740a19005c0447aeb2a7b6c49f91dfa159ccc1f19ea9f6a";
+    static const char monterey_12_0_1_sha384[] =
+        "6db616f437cb57ca098f5b7a6c01dc2f3ddc01b01032519f"
+        "0adfd936f6c37744f106a124a71bde18b46e9fa61cfd2cac";
+    static const char monterey_12_3_sha384[]   =
+        "d28c69665e52246158090b84b70ef3a143a89d0e46005b7a"
+        "c19c681bd2d69dd6194cec7e76b4300b753ea5ecbac2fd8e";
+    static const char monterey_12_4_sha384[]   =
+        "7d3fb0b7cb44d0a988847d4714dadc62dcbdd1b6e0b953fa"
+        "d7f14f81c469a2a380670d945298a4de0bbf7b84be0c849c";
+    static const char ventura_13_2_sha384[]    =
+        "e319f30b08e01f265d98507483c00c15f1b4835d98fbfb65"
+        "54b86eef54046fd36bb8b4fd57795d3c37d548a42b75d7ec";
+
+    if (s->board->chip_id == 0x6020)
+        return ventura_13_2_sha384;
+    /* J473 uses Ventura. J413 and J493 share the Monterey System volume. */
+    if (s->board->chip_id  == 0x8112)
+        return s->board_id == 0x24 ? ventura_13_2_sha384 : monterey_12_4_sha384;
+    /* The M1 Max and M1 Ultra Mac Studios share the 12.3 System volume. */
+    if (s->board->chip_id  == 0x6002 ||
+        (s->board->chip_id == 0x6001 && s->board_id == 0x04))
+        return monterey_12_3_sha384;
+    if (s->board->cpu_profile == MAC_CPU_T600X)
+        return monterey_12_0_1_sha384;
+
+    return big_sur_sha384;
+}
+
+/*
+ * Recreate the data iBoot would leave under /chosen. QEMU checks the
+ * input file here. The guest uses its payload to verify the contents
+ * of the named APFS snapshot when mounting the System volume.
+ */
+static void mac_boot_system_snapshot(MacMachineState* s,
+                                     AppleDTNode*     chosen) {
+    /* Each release IM4P wraps a 208-byte SystemVolume isys payload. */
+    enum {
+        HEADER_SIZE = 21,
+        BLOB_SIZE   = 208,
+    };
+
+    uint8_t      file_data[HEADER_SIZE + BLOB_SIZE + 1];
+    AppleDTNode* hashes;
+    FILE*        file;
+    size_t       size;
+
+    g_autofree char* digest = NULL;
+
+    file = fopen(s->system_root_hash, "rb");
+    if (!file)
+        error_setg_errno(&error_fatal, errno,
+                         "Cannot open SystemVolume root hash");
+
+    /* Read one extra byte so a valid prefix with trailing data fails. */
+    size = fread(file_data, 1, sizeof(file_data), file);
+    if (ferror(file))
+        error_setg_errno(&error_fatal, errno,
+                         "Cannot read SystemVolume root hash");
+    fclose(file);
+
+    digest = g_compute_checksum_for_data(G_CHECKSUM_SHA384, file_data, size);
+    if (size != HEADER_SIZE + BLOB_SIZE ||
+        !g_str_equal(digest, mac_system_volume_digest(s)))
+        error_setg(&error_fatal,
+                   "Expected the original SystemVolume root hash "
+                   "for this board");
+
+    /* Forward the verified iBoot data. APFS checks it against the snapshot. */
+    hashes = apple_dt_get_node(chosen, "secure-boot-hashes");
+    if (!hashes)
+        hashes = apple_dt_node_new(chosen, "secure-boot-hashes");
+
+    apple_dt_set_prop(hashes,
+                      "system-volume-auth-blob",
+                      BLOB_SIZE,
+                      file_data + HEADER_SIZE);
+    apple_dt_set_prop_str(chosen, "root-snapshot-name", s->root_snapshot);
+}
+
+
 static void mac_boot_metadata(MacMachineState* s, AppleDTNode* chosen) {
     MachineState* machine = MACHINE(s);
     AppleDTProp*  seed    = apple_dt_get_prop(chosen, "random-seed");
@@ -488,6 +596,23 @@ static void mac_boot_metadata(MacMachineState* s, AppleDTNode* chosen) {
     if (s->development_ramdisk) {
         apple_dt_del_prop_named(s->tree, "secure-root-prefix");
         info_report("Development RAM-disk boot uses a generic root policy");
+    }
+
+    /*
+     * Recovery can prepare an attached disk while booting from md0.
+     * Publish boot-uuid only when the caller selects a disk root.
+     */
+    if (s->root_volume_uuid) {
+        AppleDTProp* preboot = apple_dt_get_prop(chosen, "apfs-preboot-uuid");
+
+        /* Remove restore placeholders but keep a populated Preboot UUID. */
+        apple_dt_del_prop_named(chosen, "root-matching");
+        if (preboot && (!preboot->len || !*(const uint8_t*)preboot->data))
+            apple_dt_del_prop_named(chosen, "apfs-preboot-uuid");
+
+        apple_dt_set_prop_str(chosen, "boot-uuid", s->root_volume_uuid);
+        if (s->system_root_hash)
+            mac_boot_system_snapshot(s, chosen);
     }
 
     apple_dt_set_prop_u32(s->tree, "clock-frequency", 24000000);
@@ -746,6 +871,37 @@ static hwaddr mac_load_kernel(MacMachineState* s,
     return dram + ROUND_UP_16K(high - low);
 }
 
+/* RTBuddy maps this firmware workspace before probing the ANS2 controller. */
+static hwaddr mac_reserve_ans_memory(MacMachineState* s,
+                                     AppleDTNode*     chosen) {
+    CarveoutAllocator* ca;
+    hwaddr             base;
+
+    AppleDTNode*       nub  = mac_dt_node(s->tree, "arm-io/ans/iop-ans-nub");
+    AppleDTNode*       map  = apple_dt_get_node(chosen, "carveout-memory-map");
+    hwaddr             dram = s->board->dram_base;
+    hwaddr             size = MACHINE(s)->ram_size;
+
+    if (size <= MAC_ANS_CARVEOUT_SIZE + MiB + MAC_PAGE_SIZE) {
+        error_report("Insufficient guest RAM for the ANS2 carveout");
+        exit(1);
+    }
+    /*
+     * Allocate down from the top of RAM. The ANS driver finds the region
+     * through its device tree node. The allocator also records the range
+     * in the carveout map when the firmware tree supplies one.
+     */
+    ca   = carveout_alloc_new(map, dram, size, MAC_PAGE_SIZE);
+    base = carveout_alloc_mem(ca, MAC_ANS_CARVEOUT_SIZE);
+
+    apple_dt_set_prop_u64(nub, "region-base", base);
+    apple_dt_set_prop_u64(nub, "region-size", MAC_ANS_CARVEOUT_SIZE);
+
+    /* Return the number of usable bytes below the reserved region. */
+    return carveout_alloc_finalise(ca);
+}
+
+
 static void mac_boot(Notifier* notifier, void* data) {
     MacBootEntry        boot;
     vaddr               low;
@@ -758,6 +914,7 @@ static void mac_boot(Notifier* notifier, void* data) {
     AppleDTNode*     map     = mac_dt_node(chosen,  "memory-map");
     AppleVideoArgs   video   = { 0 };
     hwaddr           dram    = s->board->dram_base;
+    hwaddr           usable  = machine->ram_size;
 
     g_autofree uint8_t* blob = NULL;
 
@@ -776,8 +933,17 @@ static void mac_boot(Notifier* notifier, void* data) {
         return;
     }
 
+    /*
+     * Keep both the kernel and any restore RAM disk below the workspace.
+     * The boot arguments report this smaller usable size and still record
+     * the full amount of physical RAM installed in the machine.
+     */
+    if (s->internal_ans)
+        usable = mac_reserve_ans_memory(s, chosen);
+
+
     /* Keep 1 MiB free above the kernel and its boot data. */
-    end  = dram + machine->ram_size - MiB;
+    end  = dram + usable - MiB;
     next = mac_load_kernel(s, map, end, &low, &boot.pc);
 
     /* Reserve the `boot-args` page and tree before filling RAM with the
@@ -824,7 +990,7 @@ static void mac_boot(Notifier* notifier, void* data) {
                               boot.args,
                               low,
                               dram,
-                              machine->ram_size,
+                              usable,
                               next,
                               low + tree_addr - dram, tree_size,
                               &video,
@@ -913,6 +1079,45 @@ static void mac_init_cpu(MacMachineState* s, uint16_t sptm_cpu_part) {
     qdev_realize(DEVICE(&s->cluster), NULL, &error_fatal);
 }
 
+/*
+ * The internal-drive property connects a QEMU backend to ANS. Recovery
+ * can then prepare that disk while running from an initrd. Adding
+ * root-volume-uuid selects the disk as root and rules out an initrd.
+ * A sealed boot also needs the snapshot name and root hash file.
+ */
+static BlockBackend* mac_internal_drive(MacMachineState* s) {
+    MachineState* machine = MACHINE(s);
+    BlockBackend* drive   = NULL;
+
+    if (s->internal_drive) {
+        if (!s->board->has_internal_ans)
+            error_setg(&error_fatal,
+                       "Internal ANS storage requires a supported Mac board");
+        /* Look up the -drive ID. Its backend handles file or NBD I/O. */
+        drive = blk_by_name(s->internal_drive);
+        if (!drive || !blk_is_inserted(drive))
+            error_setg(&error_fatal, "Cannot find internal drive '%s'",
+                       s->internal_drive);
+    }
+
+    if (s->root_volume_uuid && (!drive || machine->initrd_filename))
+        error_setg(&error_fatal,
+                   "root-volume-uuid requires an internal disk "
+                   "and no RAM disk");
+
+    /* Check the pair here, before mac_boot_metadata() builds /chosen. */
+    if ((s->system_root_hash || s->root_snapshot) &&
+        (!s->system_root_hash         ||
+         !s->root_snapshot            ||
+         !s->root_volume_uuid         ||
+         s->development_ramdisk       ||
+         !s->board->has_internal_ans))
+        error_setg(&error_fatal,
+                   "system-root-hash and root-snapshot require a supported "
+                   "Apple silicon APFS root");
+    return drive;
+}
+
 void mac_machine_init(MachineState* machine, const MacBoard* board) {
     static const char* const root_nodes[] = {
         "chosen",
@@ -934,15 +1139,24 @@ void mac_machine_init(MachineState* machine, const MacBoard* board) {
         NULL,
     };
 
-    AppleDTNode* soc;
-    AppleDTNode* uart;
-    AppleDTNode* defaults;
-    AppleDTNode* pmgr;
-    AppleDTProp* ranges;
-    AppleDTProp* uart_reg;
-    hwaddr       io_base, uart_base;
-    uint32_t     uart_irq;
-    MacAICState* aic;
+    static const char* const storage_nodes[] = {
+        "ans",
+        "sart-ans",
+        NULL,
+    };
+
+    const char* const* additional;
+    BlockBackend*      drive;
+    AppleDTNode*       soc;
+    AppleDTNode*       uart;
+    AppleDTNode*       defaults;
+    AppleDTNode*       pmgr;
+    AppleDTProp*       ranges;
+    AppleDTProp*       uart_reg;
+    hwaddr             io_base, uart_base;
+    uint32_t           uart_irq;
+    MacAICState*       aic;
+
 
     MacMachineState* s        = MAC_MACHINE(machine);
     const MacModel*  model    = mac_select_model(machine, board);
@@ -957,8 +1171,19 @@ void mac_machine_init(MachineState* machine, const MacBoard* board) {
         .aic_dies      = board->aic_dies,
         .sptm_cpu_part = board->efficiency_part,
     };
-    bool has_aes = board->has_aes ||
-                   (board->aes_board_id && board_id == board->aes_board_id);
+
+    /*
+     * Recovery can attach a disk without changing its AES setup.
+     * For an APFS root, M2 uses mac_init_aes() and M1 uses the legacy
+     * DART path. Both need the aes and dart-sio nodes in the guest tree.
+     */
+    bool booting_disk = board->has_internal_ans && s->root_volume_uuid;
+    bool has_aes      = board->has_aes                    ||
+                        (board->aes_board_id              &&
+                         board_id == board->aes_board_id) ||
+                        (booting_disk && board->cpu_profile == MAC_CPU_M2);
+    bool keep_aes     = has_aes || booting_disk;
+
     /* Keep AES and its IOMMU together when the board requires that path. */
     const char* const io_nodes[] = {
         "aic",
@@ -967,14 +1192,16 @@ void mac_machine_init(MachineState* machine, const MacBoard* board) {
         "pmgr",
         "sep",
         "wdt",
-        has_aes ? "dart-sio" : NULL,
-        has_aes ? "aes"      : NULL,
+        keep_aes ? "dart-sio" : NULL,
+        keep_aes ? "aes"      : NULL,
         NULL
     };
 
     s->board        = board;
     s->board_id     = board_id;
     s->sptm.version = board->sptm_version;
+    drive           = mac_internal_drive(s);
+    additional      = s->sptm.version ? sptm_nodes : NULL;
 
     if (machine->ram_size > UINT64_MAX - board->dram_base ||
         machine->ram_size <= MiB + MAC_PAGE_SIZE) {
@@ -1061,10 +1288,21 @@ void mac_machine_init(MachineState* machine, const MacBoard* board) {
 
     if (has_aes)
         mac_init_aes(machine, soc, aic, io_base, board->dram_base, s->board_id);
+    else if (booting_disk)
+        mac_init_legacy_aes(machine, soc, aic, io_base, board_id);
+    if (drive) {
+        /*
+         * Build the controller before pruning the device tree. Keep both
+         * ans and sart-ans so the guest can find their register windows.
+         */
+        s->internal_ans = mac_init_internal_ans(machine, soc, aic, io_base,
+                                                board->dram_base, drive);
+        additional      = storage_nodes;
+    }
 
     /* Keep the devices and metadata used by the modeled boot path. */
     mac_keep_nodes(s->tree, root_nodes, NULL);
-    mac_keep_nodes(soc, io_nodes, s->sptm.version ? sptm_nodes : NULL);
+    mac_keep_nodes(soc,     io_nodes,   additional);
     pmgr = mac_dt_node(soc, "pmgr");
     apple_dt_set_prop_str(pmgr, "compatible", "qemu,unimplemented-pmgr");
 
@@ -1131,6 +1369,80 @@ static void mac_set_development_ramdisk(Object* obj, bool value, Error** errp) {
     MAC_MACHINE(obj)->development_ramdisk = value;
 }
 
+/*
+ * QOM can set these properties in any order. The machine keeps its
+ * own copies. mac_internal_drive() checks the combination once the
+ * board and the block backends are available.
+ */
+static char* mac_get_internal_drive(Object* obj, Error** errp) {
+    return g_strdup(MAC_MACHINE(obj)->internal_drive);
+}
+
+static void mac_set_internal_drive(Object*     obj,
+                                   const char* value,
+                                   Error**     errp) {
+    MacMachineState* s = MAC_MACHINE(obj);
+
+    g_free(s->internal_drive);
+    s->internal_drive = g_strdup(value);
+}
+
+static char* mac_get_root_volume_uuid(Object* obj, Error** errp) {
+    return g_strdup(MAC_MACHINE(obj)->root_volume_uuid);
+}
+
+static void mac_set_root_volume_uuid(Object*     obj,
+                                     const char* value,
+                                     Error**     errp) {
+    QemuUUID uuid;
+
+    MacMachineState* s = MAC_MACHINE(obj);
+
+    if (qemu_uuid_parse(value, &uuid) || qemu_uuid_is_null(&uuid)) {
+        error_setg(errp, "Expected a nonzero APFS System volume UUID");
+        return;
+    }
+    /* Use uppercase for the boot-uuid string in the device tree. */
+    g_free(s->root_volume_uuid);
+    s->root_volume_uuid = g_ascii_strup(value, -1);
+}
+
+static char* mac_get_system_root_hash(Object* obj, Error** errp) {
+    return g_strdup(MAC_MACHINE(obj)->system_root_hash);
+}
+
+static void mac_set_system_root_hash(Object*     obj,
+                                     const char* value,
+                                     Error**     errp) {
+    MacMachineState* s = MAC_MACHINE(obj);
+
+    g_free(s->system_root_hash);
+    s->system_root_hash = g_strdup(value);
+}
+
+static char* mac_get_root_snapshot(Object* obj, Error** errp) {
+    return g_strdup(MAC_MACHINE(obj)->root_snapshot);
+}
+
+static void mac_set_root_snapshot(Object*     obj,
+                                  const char* value,
+                                  Error**     errp) {
+    static const char allowed[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+
+    MacMachineState* s      = MAC_MACHINE(obj);
+    size_t           length = strlen(value);
+
+    /* Allow one snapshot name without path separators or whitespace. */
+    if (!length || length > 255 || strspn(value, allowed) != length) {
+        error_setg(errp, "Invalid APFS root snapshot name");
+        return;
+    }
+    g_free(s->root_snapshot);
+    s->root_snapshot = g_strdup(value);
+}
+
+
 static void mac_get_board_id(Object*     obj,
                              Visitor*    v,
                              const char* name,
@@ -1149,6 +1461,20 @@ static void mac_set_board_id(Object*     obj,
     visit_type_uint32(v, name, &MAC_MACHINE(obj)->board_id, errp);
 }
 
+/*
+ * Reset devices first so the ANS reset handler can restore NVMe bus
+ * mastering before the machine starts the I/O processor.
+ */
+static void mac_machine_reset(MachineState* machine, ResetType type) {
+    MacMachineState* s = MAC_MACHINE(machine);
+
+    qemu_devices_reset(type);
+    /* Reproduce the firmware's ANS startup before XNU takes control. */
+    if (s->internal_ans && type == RESET_TYPE_COLD)
+        apple_ans_power_on(s->internal_ans);
+}
+
+
 static void mac_machine_class_init(ObjectClass* klass, const void* data) {
     MachineClass* mc = MACHINE_CLASS(klass);
 
@@ -1160,6 +1486,8 @@ static void mac_machine_class_init(ObjectClass* klass, const void* data) {
     mc->no_floppy         = true;
     mc->no_cdrom          = true;
     mc->no_parallel       = true;
+    mc->reset             = mac_machine_reset;
+
     object_class_property_add_str(klass,
                                   "trustcache",
                                   mac_get_trustcache,
@@ -1168,6 +1496,31 @@ static void mac_machine_class_init(ObjectClass* klass, const void* data) {
                                    "development-ramdisk",
                                    mac_get_development_ramdisk,
                                    mac_set_development_ramdisk);
+    object_class_property_add_str(klass, "internal-drive",
+                                  mac_get_internal_drive,
+                                  mac_set_internal_drive);
+
+    object_class_property_set_description(klass, "internal-drive",
+        "Block backend ID for the internal ANS storage controller");
+    object_class_property_add_str(klass,
+                                  "root-volume-uuid",
+                                  mac_get_root_volume_uuid,
+                                  mac_set_root_volume_uuid);
+    object_class_property_set_description(klass, "root-volume-uuid",
+        "APFS System volume UUID to publish in the boot device tree");
+    object_class_property_add_str(klass,
+                                  "system-root-hash",
+                                  mac_get_system_root_hash,
+                                  mac_set_system_root_hash);
+    object_class_property_set_description(klass, "system-root-hash",
+        "Original Apple SystemVolume Image4 payload for this board");
+    object_class_property_add_str(klass,
+                                  "root-snapshot",
+                                  mac_get_root_snapshot,
+                                  mac_set_root_snapshot);
+    object_class_property_set_description(klass, "root-snapshot",
+        "Name of the sealed APFS System snapshot");
+
     object_class_property_add(klass,
                               "board-id",
                               "uint32",
@@ -1176,6 +1529,17 @@ static void mac_machine_class_init(ObjectClass* klass, const void* data) {
                               NULL,
                               NULL);
 }
+
+static void mac_machine_finalize(Object* obj) {
+    MacMachineState* s = MAC_MACHINE(obj);
+
+    /* The machine owns these strings. QOM owns the ANS child device. */
+    g_free(s->internal_drive);
+    g_free(s->root_volume_uuid);
+    g_free(s->system_root_hash);
+    g_free(s->root_snapshot);
+}
+
 
 static void mac_init(MachineState* machine) {
     mac_machine_init(machine, MAC_MACHINE_GET_CLASS(machine)->board);
@@ -1225,13 +1589,14 @@ static void mac_chip_class_init(ObjectClass* klass, const void* data) {
 
 static const TypeInfo mac_machine_types[] = {
     {
-        .name          = TYPE_MAC_MACHINE,
-        .parent        = TYPE_MACHINE,
-        .abstract      = true,
-        .class_size    = sizeof(MacMachineClass),
-        .instance_size = sizeof(MacMachineState),
-        .interfaces    = aarch64_machine_interfaces,
-        .class_init    = mac_machine_class_init,
+        .name              = TYPE_MAC_MACHINE,
+        .parent            = TYPE_MACHINE,
+        .abstract          = true,
+        .class_size        = sizeof(MacMachineClass),
+        .instance_size     = sizeof(MacMachineState),
+        .instance_finalize = mac_machine_finalize,
+        .interfaces        = aarch64_machine_interfaces,
+        .class_init        = mac_machine_class_init,
     },
     MAC_SOC(t6000),
     MAC_SOC(t6001),

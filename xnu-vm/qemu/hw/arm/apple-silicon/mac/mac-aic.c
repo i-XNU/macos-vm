@@ -27,8 +27,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(MacAICState, MAC_AIC)
 /* Capacity sets spacing. Firmware or the profile sets the input count. */
 #define MAC_AIC_CAPACITY     4096
 #define MAC_AIC_V1_CAPACITY  1024
-#define MAC_AIC_V2_INPUTS    1806
-#define MAC_AIC_T8112_INPUTS 1152
 #define MAC_AIC_MAX_DIES     2
 #define MAC_AIC_DIE_SHIFT    24
 #define MAC_AIC_TS_COUNT     16
@@ -104,6 +102,17 @@ typedef struct MacAIC3Layout {
     unsigned irq_count;
     bool     physical_timebase;
 } MacAIC3Layout;
+
+/*
+ * These counts limit the interrupt numbers a board can use. The bitmap
+ * offsets still use MAC_AIC_CAPACITY, so adding inputs for ANS leaves the
+ * rest of the register layout unchanged.
+ */
+static const unsigned mac_aic2_inputs[] = {
+    [MAC_AIC_V2]       = 1806,
+    [MAC_AIC_V2_T8112] = 1152,
+    [MAC_AIC_V2_T6020] = 1833, /* ANS2 delivers completions on input 1832. */
+};
 
 /* AICv3 aperture sizes and active input counts vary by SoC. */
 static const MacAIC3Layout mac_aic3_layouts[] = {
@@ -643,8 +652,7 @@ MacAICState* mac_aic_create(MachineState* machine,
         s->timestamp_base = AIC3_TIMESTAMP;
     }
     else {
-        s->irq_count      = version == MAC_AIC_V2_T8112 ? MAC_AIC_T8112_INPUTS
-                                                        : MAC_AIC_V2_INPUTS;
+        s->irq_count      = mac_aic2_inputs[version];
         s->bitmap_base    = AIC2_IRQ_CONFIG + MAC_AIC_CAPACITY * sizeof(uint32_t);
         s->event          = version == MAC_AIC_V2_T8112 ? AIC2_T8112_EVENT
                                                         : AIC2_EVENT;

@@ -39,32 +39,41 @@
 #endif
 
 
-#define REG_INT_MASK_SET (0x0)
-#define REG_INT_MASK_CLR (0x4)
-#define REG_IOP_CTRL (0x8)
-#define REG_AP_CTRL (0xC)
-#define REG_IOP_SEND0 (0x700)
-#define REG_IOP_SEND1 (0x704)
-#define REG_IOP_SEND2 (0x708)
-#define REG_IOP_SEND3 (0x70C)
-#define REG_IOP_RECV0 (0x710)
-#define REG_IOP_RECV1 (0x714)
-#define REG_IOP_RECV2 (0x718)
-#define REG_IOP_RECV3 (0x71C)
-#define REG_AP_SEND0 (0x720)
-#define REG_AP_SEND1 (0x724)
-#define REG_AP_SEND2 (0x728)
-#define REG_AP_SEND3 (0x72C)
-#define REG_AP_RECV0 (0x730)
-#define REG_AP_RECV1 (0x734)
-#define REG_AP_RECV2 (0x738)
-#define REG_AP_RECV3 (0x73C)
+#define REG_INT_MASK_SET   (0x0)
+#define REG_INT_MASK_CLR   (0x4)
+#define REG_IOP_CTRL       (0x8)
+#define REG_AP_CTRL        (0xC)
+/* The T8103 ASC moves the FIFO controls and keeps the message offsets. */
+#define REG_T8103_IOP_CTRL (0x10)
+#define REG_T8103_AP_CTRL  (0x14)
+#define REG_IOP_SEND0      (0x700)
+#define REG_IOP_SEND1      (0x704)
+#define REG_IOP_SEND2      (0x708)
+#define REG_IOP_SEND3      (0x70C)
+#define REG_IOP_RECV0      (0x710)
+#define REG_IOP_RECV1      (0x714)
+#define REG_IOP_RECV2      (0x718)
+#define REG_IOP_RECV3      (0x71C)
+#define REG_AP_SEND0       (0x720)
+#define REG_AP_SEND1       (0x724)
+#define REG_AP_SEND2       (0x728)
+#define REG_AP_SEND3       (0x72C)
+#define REG_AP_RECV0       (0x730)
+#define REG_AP_RECV1       (0x734)
+#define REG_AP_RECV2       (0x738)
+#define REG_AP_RECV3       (0x73C)
 
-static void apple_a7iop_v4_mailbox_reg_write(void *opaque, hwaddr addr,
-                                             const uint64_t data, unsigned size)
-{
-    AppleA7IOPMailbox *s = opaque;
-    AppleA7IOPMessage *msg;
+/*
+ * Both layouts share the same mailbox state. The I/O processor (IOP)
+ * and application processor (AP) each have two offsets for their own
+ * control register. Both aliases call the same read and write helpers.
+ */
+static void apple_a7iop_v4_mailbox_reg_write(void*          opaque,
+                                             hwaddr         addr,
+                                             const uint64_t data,
+                                             unsigned       size) {
+    AppleA7IOPMailbox* s = opaque;
+    AppleA7IOPMessage* msg;
 
     switch (addr) {
     case REG_INT_MASK_SET:
@@ -74,9 +83,11 @@ static void apple_a7iop_v4_mailbox_reg_write(void *opaque, hwaddr addr,
         apple_a7iop_mailbox_clear_int_mask(s, (uint32_t)data);
         break;
     case REG_IOP_CTRL:
+    case REG_T8103_IOP_CTRL:
         apple_a7iop_mailbox_set_iop_ctrl(s, (uint32_t)data);
         break;
     case REG_AP_CTRL:
+    case REG_T8103_AP_CTRL:
         apple_a7iop_mailbox_set_ap_ctrl(s, (uint32_t)data);
         break;
     case REG_IOP_SEND0:
@@ -122,20 +133,22 @@ static void apple_a7iop_v4_mailbox_reg_write(void *opaque, hwaddr addr,
     }
 }
 
-static uint64_t apple_a7iop_v4_mailbox_reg_read(void *opaque, hwaddr addr,
-                                                unsigned size)
-{
-    AppleA7IOPMailbox *s = opaque;
-    AppleA7IOPMessage *msg;
-    uint64_t ret = 0;
+static uint64_t apple_a7iop_v4_mailbox_reg_read(void*    opaque,
+                                                hwaddr   addr,
+                                                unsigned size) {
+    AppleA7IOPMailbox* s   = opaque;
+    AppleA7IOPMessage* msg;
+    uint64_t           ret = 0;
 
     switch (addr) {
     case REG_INT_MASK_SET:
     case REG_INT_MASK_CLR:
         return apple_a7iop_mailbox_get_int_mask(s);
     case REG_IOP_CTRL:
+    case REG_T8103_IOP_CTRL:
         return apple_a7iop_mailbox_get_iop_ctrl(s);
     case REG_AP_CTRL:
+    case REG_T8103_AP_CTRL:
         return apple_a7iop_mailbox_get_ap_ctrl(s);
     case REG_IOP_RECV0:
         WITH_QEMU_LOCK_GUARD(&s->lock)

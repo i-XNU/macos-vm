@@ -21,8 +21,10 @@
 #include "qemu/osdep.h"
 #include "hw/block/apple-silicon/ans.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/misc/apple-silicon/a7iop/rtkit.h"
 #include "hw/nvme/nvme.h"
+#include "hw/pci-host/gpex.h"
 #include "hw/pci/msi.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
@@ -68,14 +70,19 @@ struct AppleANSState {
     MemoryRegion io_mmio;
     MemoryRegion io_ioport;
     MemoryRegion msix;
-    AppleRTKit *rtk;
-    qemu_irq irq;
+    AppleRTKit*  rtk;
+    qemu_irq     irq;
 
-    NvmeCtrl *nvme;
-    uint32_t nvme_interrupt_idx;
-    uint32_t vendor_reg[NVME_APPLE_VENDOR_REG_SIZE / sizeof(uint32_t)];
-    bool started;
-    PCIBus *pci_bus;
+    NvmeCtrl*    nvme;
+    uint32_t     nvme_interrupt_idx;
+    uint32_t     vendor_reg[NVME_APPLE_VENDOR_REG_SIZE / sizeof(uint32_t)];
+    bool         started;
+    PCIBus*      pci_bus;
+    /* Only the integrated Mac controller owns a private host and DMA view. */
+    AddressSpace internal_dma_as;
+    MemoryRegion internal_dma;
+    MemoryRegion dram_dma;
+    DeviceState* internal_host;
 };
 
 static void ascv2_core_reg_write(void *opaque, hwaddr addr, uint64_t data,
@@ -119,23 +126,30 @@ static const MemoryRegionOps iop_autoboot_reg_ops = {
     .read = iop_autoboot_reg_read,
 };
 
-static void apple_ans_vendor_reg_write(void *opaque, hwaddr addr, uint64_t data,
-                                       unsigned size)
-{
-    AppleANSState *s = opaque;
-    uint32_t *mmio = &s->vendor_reg[addr >> 2];
+/*
+ * The low 0x1200 bytes of the ANS window alias the NVMe registers.
+ * For the Apple vendor registers, save writes by word offset so the
+ * guest can read its configuration back. The three fixed values in
+ * the read handler take precedence over the saved words.
+ */
+static void apple_ans_vendor_reg_write(void*    opaque,
+                                       hwaddr   addr,
+                                       uint64_t data,
+                                       unsigned size) {
+    AppleANSState* s = opaque;
+
     DPRINTF("ANS2: vendor reg WRITE @ 0x" HWADDR_FMT_plx
             " value: 0x" HWADDR_FMT_plx "\n",
             addr, data);
-    *mmio = data;
+    if (addr < sizeof(s->vendor_reg))
+        s->vendor_reg[addr >> 2] = data;
 }
 
-static uint64_t apple_ans_vendor_reg_read(void *opaque, hwaddr addr,
-                                          unsigned size)
-{
-    AppleANSState *s = opaque;
-    uint32_t *mmio = &s->vendor_reg[addr >> 2];
-    uint32_t val = *mmio;
+static uint64_t apple_ans_vendor_reg_read(void*    opaque,
+                                          hwaddr   addr,
+                                          unsigned size) {
+    AppleANSState* s   = opaque;
+    uint32_t       val = 0;
 
     DPRINTF("ANS2: vendor reg READ @ 0x" HWADDR_FMT_plx "\n", addr);
     switch (addr) {
@@ -149,6 +163,8 @@ static uint64_t apple_ans_vendor_reg_read(void *opaque, hwaddr addr,
         val = 0x6000;
         break;
     default:
+        if (addr < sizeof(s->vendor_reg))
+            val = s->vendor_reg[addr >> 2];
         break;
     }
     return val;
@@ -205,6 +221,90 @@ static void apple_ans_start(void *opaque)
 static void apple_ans_ep_handler(void *opaque, uint8_t ep, uint64_t msg)
 {
     ANS_LOG_MSG(ep, msg);
+}
+
+/*
+ * The private bus has one NVMe function. All its DMA requests use
+ * the address space populated by apple_ans_attach_internal_drive().
+ */
+static AddressSpace* apple_ans_internal_dma(PCIBus* bus,
+                                            void*   opaque,
+                                            int     devfn) {
+    AppleANSState* s = opaque;
+
+    return &s->internal_dma_as;
+}
+
+static const PCIIOMMUOps apple_ans_internal_iommu = {
+    .get_address_space = apple_ans_internal_dma,
+};
+
+void apple_ans_attach_internal_drive(SysBusDevice* dev,
+                                     BlockBackend* drive,
+                                     MemoryRegion* ram,
+                                     hwaddr        dram) {
+    DeviceState*   host;
+
+    AppleANSState* s = APPLE_ANS(dev);
+
+    assert(!s->pci_bus);
+
+    /*
+     * The guest sees the ANS register window from the Apple device tree.
+     * The private bus hosts the reusable NVMe function. The standard
+     * queues and their PRPs use a guest RAM aperture. The board's separate
+     * SART aperture models the firmware's mappings.
+     */
+    host = qdev_new(TYPE_GPEX_HOST);
+    qdev_prop_set_uint8(host, "num-irqs", 1);
+    object_property_add_child(OBJECT(s), "internal-pci-host", OBJECT(host));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    /* Send PCI interrupts through ANS to the Mac interrupt controller. */
+    sysbus_connect_irq(SYS_BUS_DEVICE(host),
+                       0,
+                       qdev_get_gpio_in_named(DEVICE(s), "interrupt_pci", 0));
+
+    s->internal_host = host;
+    s->pci_bus       = PCI_HOST_BRIDGE(host)->bus;
+
+    /*
+     * The guest writes physical addresses into queue base registers
+     * and NVMe data pointers (PRPs). Place RAM offset zero at the board's
+     * DRAM base so a DMA read sees the same bytes as a CPU read.
+     * The alias shares the RAM backing and leaves other addresses unmapped.
+     */
+    memory_region_init(&s->internal_dma,
+                       OBJECT(s),
+                       "ans.internal.dma",
+                       UINT64_MAX);
+    memory_region_init_alias(&s->dram_dma,
+                             OBJECT(s),
+                             "ans.dram.dma",
+                             ram,
+                             0,
+                             memory_region_size(ram));
+    memory_region_add_subregion(&s->internal_dma, dram, &s->dram_dma);
+    address_space_init(&s->internal_dma_as,
+                       &s->internal_dma,
+                       "ans.internal.dma");
+    pci_setup_iommu(s->pci_bus, &apple_ans_internal_iommu, s);
+
+    /* Namespace type 1 is the onboard disk visible to the Apple driver. */
+    s->nvme->namespace.params.nstype = 1;
+    qdev_prop_set_drive(DEVICE(s->nvme), "drive", drive);
+    /* The internal controller also receives messages on user endpoint 1. */
+    apple_rtkit_register_user_ep(s->rtk, 1, s, apple_ans_ep_handler);
+}
+
+/*
+ * The machine calls this after a cold reset. Setting RUN starts the
+ * I/O processor and its RTKit handshake. apple_ans_start() separately
+ * enables memory access and bus mastering on the PCI function.
+ */
+void apple_ans_power_on(SysBusDevice* dev) {
+    AppleANSState* s = APPLE_ANS(dev);
+
+    apple_a7iop_set_cpu_ctrl(APPLE_A7IOP(s->rtk), CPU_CTRL_RUN);
 }
 
 static const AppleRTKitOps ans_rtkit_ops = {
@@ -285,10 +385,10 @@ SysBusDevice *apple_ans_from_node(AppleDTNode *node, AppleA7IOPVersion version,
     return sbd;
 }
 
-static void apple_ans_realize(DeviceState *dev, Error **errp)
-{
-    AppleANSState *s = APPLE_ANS(dev);
-    PCIDevice *pci_dev = PCI_DEVICE(s->nvme);
+static void apple_ans_realize(DeviceState* dev, Error** errp) {
+    AppleANSState* s       = APPLE_ANS(dev);
+    PCIDevice*     pci_dev = PCI_DEVICE(s->nvme);
+
     qdev_realize(DEVICE(s->nvme), BUS(s->pci_bus), &error_fatal);
     g_assert_true(pci_is_express(pci_dev));
     pcie_endpoint_cap_init(pci_dev, 0);
@@ -301,6 +401,13 @@ static void apple_ans_realize(DeviceState *dev, Error **errp)
     //                           QEMU_PCI_EXP_LNK_8GT);
     pcie_aer_init(pci_dev, PCI_ERR_VER, 0x100, PCI_ERR_SIZEOF, &error_fatal);
     pci_config_set_class(pci_dev->config, PCI_CLASS_STORAGE_OTHER);
+
+    /*
+     * The integrated controller is already attached at reset. Keep its
+     * DMA live while the ASC runs the normal RTKit mailbox handshake.
+     */
+    if (s->internal_host)
+        apple_ans_start(s);
 #if 0
     pci_config_set_interrupt_pin(pci_dev->config, 1);
     pci_set_byte(pci_dev->config + PCI_INTERRUPT_LINE, 0xff);
@@ -312,19 +419,32 @@ static void apple_ans_realize(DeviceState *dev, Error **errp)
     sysbus_realize(SYS_BUS_DEVICE(s->rtk), errp);
 }
 
-static void apple_ans_unrealize(DeviceState *dev)
-{
-    AppleANSState *s = APPLE_ANS(dev);
+static void apple_ans_unrealize(DeviceState* dev) {
+    AppleANSState* s = APPLE_ANS(dev);
 
     qdev_unrealize(DEVICE(s->rtk));
+    if (s->internal_host) {
+        /* Stop NVMe before removing its DMA mappings and private bus. */
+        qdev_unrealize(DEVICE(s->nvme));
+        address_space_destroy(&s->internal_dma_as);
+        memory_region_del_subregion(&s->internal_dma, &s->dram_dma);
+        qdev_unrealize(s->internal_host);
+    }
 }
 
-static void apple_ans_reset(DeviceState *qdev)
-{
-    AppleANSState *s = APPLE_ANS(qdev);
-    PCIDevice *d = PCI_DEVICE(s->nvme);
+static void apple_ans_reset(DeviceState* qdev) {
+    AppleANSState* s = APPLE_ANS(qdev);
+    PCIDevice*     d = PCI_DEVICE(s->nvme);
 
     pcie_cap_deverr_reset(d);
+    if (s->internal_host) {
+        /*
+         * Restore PCI memory access and bus mastering after clearing the
+         * vendor settings. The machine handles I/O processor startup.
+         */
+        memset(s->vendor_reg, 0, sizeof(s->vendor_reg));
+        apple_ans_start(s);
+    }
 }
 
 static int apple_ans_post_load(void *opaque, int version_id)

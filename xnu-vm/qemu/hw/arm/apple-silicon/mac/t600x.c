@@ -22,6 +22,7 @@ const MacBoard mac_t6000_board = {
     .banked_nvram     = true,
     .ap_watchdog      = true,
     .ioa_lock_regs    = true,
+    .has_internal_ans = true,
 };
 
 const MacBoard mac_t6001_board = {
@@ -40,6 +41,7 @@ const MacBoard mac_t6001_board = {
     .banked_nvram     = true,
     .ap_watchdog      = true,
     .ioa_lock_regs    = true,
+    .has_internal_ans = true,
 };
 
 const MacBoard mac_t6002_board = {
@@ -59,6 +61,7 @@ const MacBoard mac_t6002_board = {
     .banked_nvram     = true,
     .ap_watchdog      = true,
     .ioa_lock_regs    = true,
+    .has_internal_ans = true,
 };
 
 /* These M2 profiles also publish a boot nonce hash and expose SIO AES. */
@@ -72,7 +75,8 @@ const MacBoard mac_t6020_board = {
     .efficiency_part  = 0x34,
     .performance_part = 0x35,
     .dram_base        = 0x10000000000ULL,
-    .aic_version      = MAC_AIC_V2,
+    /* The T6020 profile includes the ANS completion interrupt at 1832. */
+    .aic_version      = MAC_AIC_V2_T6020,
     .aic_dies         = 1,
     .cpu_profile      = MAC_CPU_M2,
     .banked_nvram     = true,
@@ -80,6 +84,7 @@ const MacBoard mac_t6020_board = {
     .boot_nonce_hash  = true,
     .ioa_lock_regs    = true,
     .has_aes          = true,
+    .has_internal_ans = true,
 };
 
 const MacBoard mac_t6021_board = {

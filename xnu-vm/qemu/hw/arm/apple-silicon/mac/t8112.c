@@ -27,4 +27,5 @@ const MacBoard mac_t8112_board = {
     .boot_nonce_hash  = true,
     /* Ventura on J473 uses the SIO AES engine during early userspace. */
     .aes_board_id     = J473_BOARD_ID,
+    .has_internal_ans = true,
 };

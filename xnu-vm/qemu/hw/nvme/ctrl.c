@@ -9666,6 +9666,8 @@ static bool nvme_set_migration_blockers(NvmeCtrl *n, PCIDevice *pci_dev,
         case NVME_CMD_DSM:
         case NVME_CMD_VERIFY:
         case NVME_CMD_COPY:
+        /* Inferno acknowledges reprioritization without changing state. */
+        case NVME_CMD_REPRIORITIZE:
             break;
         case NVME_CMD_IO_MGMT_RECV:
         case NVME_CMD_IO_MGMT_SEND:

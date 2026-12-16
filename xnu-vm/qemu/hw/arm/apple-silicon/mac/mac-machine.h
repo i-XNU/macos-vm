@@ -44,6 +44,8 @@ typedef struct MacBoard {
     bool             ioa_physical_bounds;
     bool             omit_pmgr_interrupt_clients;
     bool             has_aes;
+    /* Support internal-drive on this board when a backend is supplied. */
+    bool             has_internal_ans;
     /* A non-zero version selects the SPTM handoff ABI. */
     unsigned         sptm_version;
     /* A non-zero ID can enable AES on one board in this profile. */

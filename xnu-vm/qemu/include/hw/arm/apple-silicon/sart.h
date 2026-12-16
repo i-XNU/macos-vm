@@ -36,5 +36,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AppleSARTIOMMUMemoryRegion,
                            APPLE_SART_IOMMU_MEMORY_REGION)
 
 SysBusDevice *apple_sart_from_node(AppleDTNode *node);
+/* Deny DMA outside enabled regions on this SART instance. */
+void apple_sart_require_regions(SysBusDevice* dev);
 
 #endif /* HW_ARM_APPLE_SILICON_SART_H */

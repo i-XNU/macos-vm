@@ -741,6 +741,7 @@ config APPLE_SOC
     select EXYNOS4 # UART
     select OR_IRQ
     select UNIMP
+    select PCI_EXPRESS_GENERIC_BRIDGE
     select APPLE_ANS
     select APPLE_NVME_MMU
     select APPLE_I2C

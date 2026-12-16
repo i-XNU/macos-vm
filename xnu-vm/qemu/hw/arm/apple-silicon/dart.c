@@ -118,20 +118,31 @@ REG32(DART_SID_VALID, 0xFC)
     FIELD(DART_SID_CONFIG, BYPASS_ADDR_39_32, 16, 4)
 #define A_DART_TLB_CONFIG(sid) (0x180 + ((sid) << 2))
 #define R_DART_TLB_CONFIG(sid) (A_DART_TLB_CONFIG(sid) >> 2)
-#define A_DART_TTBR(sid, idx) \
-    (0x200 + (((DART_MAX_STREAMS * (sid)) + (DART_MAX_TTBR * (idx))) << 2))
-#define R_DART_TTBR(sid, idx) (A_DART_TTBR(sid, idx) >> 2)
+/*
+ * Each stream owns four consecutive translation table base registers
+ * (TTBRs). A_DART_TTBR gives a byte offset. R_DART_TTBR gives the word
+ * index used by the register handlers.
+ */
+#define A_DART_TTBR(sid, idx)  (0x200 + ((DART_MAX_TTBR * (sid) + (idx)) << 2))
+#define R_DART_TTBR(sid, idx)  (A_DART_TTBR(sid, idx) >> 2)
 FIELD(DART_TTBR, VALID, 31, 1)
 #define DART_TTBR_SHIFT (12)
-#define DART_TTBR_MASK (0xFFFFFFF)
+#define DART_TTBR_MASK  (0xFFFFFFF)
+#define DART_T6000_TTBR_MASK MAKE_64BIT_MASK(0, 30)
 FIELD(DART_PTE, NO_WRITE, 7, 1)
-FIELD(DART_PTE, NO_READ, 8, 1)
-#define DART_PTE_AP_MASK (3 << 7)
-#define DART_PTE_VALID (1 << 0) // wut?
+FIELD(DART_PTE, NO_READ,  8, 1)
+#define DART_PTE_AP_MASK    (3 << 7)
+#define DART_PTE_VALID      (1 << 0)
 #define DART_PTE_TYPE_TABLE (1 << 0)
 #define DART_PTE_TYPE_BLOCK (3 << 0)
-#define DART_PTE_TYPE_MASK (0x3)
-#define DART_PTE_ADDR_MASK (0xFFFFFFFFFFull)
+#define DART_PTE_TYPE_MASK  (0x3)
+#define DART_PTE_ADDR_MASK  (0xFFFFFFFFFFull)
+#define DART_T6000_PTE_ADDR_MASK  MAKE_64BIT_MASK(10, 28)
+#define DART_T6000_PTE_ADDR_SHIFT 4
+FIELD(DART_T6000_PTE, NO_WRITE,       2,  1)
+FIELD(DART_T6000_PTE, NO_READ,        3,  1)
+FIELD(DART_T6000_PTE, SUBPAGE_END,   40, 12)
+FIELD(DART_T6000_PTE, SUBPAGE_START, 52, 12)
 // 0x1000 = ??, default val 0x3B6D
 REG32(DART_PERF_SID_ENABLE_LOW, 0x1004)
 REG32(DART_PERF_SID_ENABLE_HIGH, 0x1008)
@@ -172,7 +183,8 @@ typedef struct {
     uint32_t error_status;
     uint64_t error_address;
     uint32_t config;
-    uint8_t sid_remap[DART_MAX_STREAMS];
+    uint32_t sid_enabled;
+    uint8_t  sid_remap[DART_MAX_STREAMS];
     uint32_t sid_config[DART_MAX_STREAMS];
     uint32_t ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
 } AppleDARTDARTRegs;
@@ -192,18 +204,19 @@ struct AppleDARTMapperInstance {
 };
 
 struct AppleDARTState {
-    SysBusDevice parent_obj;
-    qemu_irq irq;
-    AppleDARTInstance **instances;
-    uint32_t num_instances;
-    uint32_t page_size;
-    uint32_t page_shift;
-    uint64_t page_mask;
-    uint64_t page_bits;
-    uint32_t l_mask[3];
-    uint32_t l_shift[3];
-    uint64_t sid_mask;
-    uint32_t dart_options;
+    SysBusDevice        parent_obj;
+    qemu_irq            irq;
+    AppleDARTInstance** instances;
+    uint32_t            num_instances;
+    uint32_t            page_size;
+    uint32_t            page_shift;
+    uint64_t            page_mask;
+    uint64_t            page_bits;
+    uint32_t            l_mask[3];
+    uint32_t            l_shift[3];
+    uint64_t            sid_mask;
+    uint32_t            dart_options;
+    bool                t6000_format;
 };
 
 static int apple_dart_device_list(Object *obj, void *opaque)
@@ -256,15 +269,27 @@ static void apple_dart_update_irq(AppleDARTState *dart)
     qemu_irq_lower(dart->irq);
 }
 
-static void apple_dart_mapper_reg_write(void *opaque, hwaddr addr,
-                                        uint64_t data, unsigned size)
-{
-    AppleDARTMapperInstance *mapper = opaque;
-    uint32_t val = data;
-    uint32_t i;
-    uint32_t set_index;
-    uint64_t sid_mask = 0;
-    IOMMUTLBEvent event = { 0 };
+/*
+ * On T6000, setting LOCK freezes the stream configuration, remapping
+ * and table bases until reset. The guest can still invalidate cached
+ * translations and acknowledge faults.
+ */
+static bool apple_dart_config_locked(const AppleDARTMapperInstance* mapper) {
+    return mapper->common.dart->t6000_format &&
+           FIELD_EX32(mapper->regs.config, DART_CONFIG, LOCK);
+}
+
+static void apple_dart_mapper_reg_write(void*    opaque,
+                                        hwaddr   addr,
+                                        uint64_t data,
+                                        unsigned size) {
+    uint32_t                 i;
+    uint32_t                 set_index;
+    uint64_t                 sid_mask = 0;
+    uint32_t                 val      = data;
+    IOMMUTLBEvent            event    = { 0 };
+    AppleDARTMapperInstance* mapper   = opaque;
+
 
     DPRINTF("%s[%d]: (DART) 0x" HWADDR_FMT_plx " <- 0x" HWADDR_FMT_plx "\n",
             mapper->common.dart->parent_obj.parent_obj.id, mapper->common.id,
@@ -333,27 +358,47 @@ static void apple_dart_mapper_reg_write(void *opaque, hwaddr addr,
         apple_dart_update_irq(mapper->common.dart);
         break;
     case R_DART_CONFIG:
-        mapper->regs.config = val;
+        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex) {
+            if (!apple_dart_config_locked(mapper))
+                mapper->regs.config = val;
+        }
         break;
     case R_DART_SID_REMAP(0)...(R_DART_SID_REMAP(DART_MAX_STREAMS) - 1):
-        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex)
-        {
-            i = addr - A_DART_SID_REMAP(0);
-            *(uint32_t *)&mapper->regs.sid_remap[i] = val;
+        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex) {
+            if (!apple_dart_config_locked(mapper)) {
+                uint8_t* remap = mapper->regs.sid_remap;
+
+                /* One write updates four adjacent 8-bit stream IDs. */
+                i                     = addr - A_DART_SID_REMAP(0);
+                *(uint32_t*)&remap[i] = val;
+            }
+        }
+        break;
+    case R_DART_SID_VALID:
+        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex) {
+            /* Limit the enable mask to streams supported by this DART. */
+            if (mapper->common.dart->t6000_format &&
+                !apple_dart_config_locked(mapper))
+                mapper->regs.sid_enabled = val & mapper->common.dart->sid_mask;
         }
         break;
     case R_DART_SID_CONFIG(0)...(R_DART_SID_CONFIG(DART_MAX_STREAMS) - 1):
-        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex)
-        {
-            i = (addr >> 2) - R_DART_SID_CONFIG(0);
-            mapper->regs.sid_config[i] = val;
+        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex) {
+            if (!apple_dart_config_locked(mapper)) {
+                i                          = (addr >> 2) - R_DART_SID_CONFIG(0);
+                mapper->regs.sid_config[i] = val;
+            }
         }
         break;
-    case R_DART_TTBR(0, 0)...(R_DART_TTBR(DART_MAX_STREAMS, DART_MAX_TTBR) - 1):
-        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex)
-        {
-            i = (addr >> 2) - R_DART_TTBR(0, 0);
-            ((uint32_t *)mapper->regs.ttbr)[i] = val;
+    case R_DART_TTBR(0, 0)...(R_DART_TTBR(DART_MAX_STREAMS, 0) - 1):
+        WITH_QEMU_LOCK_GUARD(&mapper->common.mutex) {
+            if (!apple_dart_config_locked(mapper)) {
+                /* TTBRs appear in ttbr[sid][idx] order in MMIO. */
+                uint32_t* ttbr = (uint32_t*)mapper->regs.ttbr;
+
+                i       = (addr >> 2) - R_DART_TTBR(0, 0);
+                ttbr[i] = val;
+            }
         }
         break;
     default:
@@ -361,11 +406,11 @@ static void apple_dart_mapper_reg_write(void *opaque, hwaddr addr,
     }
 }
 
-static uint64_t apple_dart_mapper_reg_read(void *opaque, hwaddr addr,
-                                           unsigned size)
-{
-    AppleDARTMapperInstance *mapper = opaque;
-    uint32_t i;
+static uint64_t apple_dart_mapper_reg_read(void*    opaque,
+                                           hwaddr   addr,
+                                           unsigned size) {
+    AppleDARTMapperInstance* mapper = opaque;
+    uint32_t                 i;
 
     DPRINTF("%s[%d]: (DART) 0x" HWADDR_FMT_plx "\n",
             mapper->common.dart->parent_obj.parent_obj.id, mapper->common.id,
@@ -390,15 +435,17 @@ static uint64_t apple_dart_mapper_reg_read(void *opaque, hwaddr addr,
         return extract64(mapper->regs.error_address, 32, 32);
     case R_DART_CONFIG:
         return mapper->regs.config;
+    case R_DART_SID_VALID:
+        return mapper->regs.sid_enabled;
     case R_DART_SID_REMAP(0)...(R_DART_SID_REMAP(DART_MAX_STREAMS) - 1):
         i = addr - A_DART_SID_REMAP(0);
-        return *(uint32_t *)&mapper->regs.sid_remap[i];
+        return *(uint32_t*)&mapper->regs.sid_remap[i];
     case R_DART_SID_CONFIG(0)...(R_DART_SID_CONFIG(DART_MAX_STREAMS) - 1):
         i = (addr >> 2) - R_DART_SID_CONFIG(0);
         return mapper->regs.sid_config[i];
-    case R_DART_TTBR(0, 0)...(R_DART_TTBR(DART_MAX_STREAMS, DART_MAX_TTBR) - 1):
+    case R_DART_TTBR(0, 0)...(R_DART_TTBR(DART_MAX_STREAMS, 0) - 1):
         i = (addr >> 2) - R_DART_TTBR(0, 0);
-        return ((uint32_t *)mapper->regs.ttbr)[i];
+        return ((uint32_t*)mapper->regs.ttbr)[i];
     default:
         return 0;
     }
@@ -452,83 +499,155 @@ static const MemoryRegionOps apple_dart_dummy_reg_ops = {
     .valid.unaligned = false,
 };
 
-static inline uint32_t apple_dart_mapper_ptw(AppleDARTMapperInstance *mapper,
-                                             uint32_t sid, hwaddr iova,
-                                             IOMMUTLBEntry *tlb_entry)
-{
-    AppleDARTState *dart = mapper->common.dart;
+/*
+ * Both TTBR formats count 4 KiB units, even with 16 KiB DMA pages.
+ * Mask off the valid bit before converting the base to a byte address.
+ */
+static uint64_t apple_dart_ttbr_addr(const AppleDARTState* dart,
+                                     uint64_t              ttbr) {
+    uint64_t mask = dart->t6000_format ? DART_T6000_TTBR_MASK : DART_TTBR_MASK;
 
-    uint64_t idx = (iova & (dart->l_mask[0])) >> dart->l_shift[0];
-    uint64_t pte;
-    uint64_t pa;
-    int level;
-    MemTxResult res;
+    return (ttbr & mask) << DART_TTBR_SHIFT;
+}
 
-    if (sid >= DART_MAX_STREAMS || (dart->sid_mask & BIT_ULL(sid)) == 0 ||
-        idx >= DART_MAX_TTBR ||
-        !FIELD_EX32(mapper->regs.ttbr[sid][idx], DART_TTBR, VALID)) {
+/*
+ * A T6000 page table entry stores physical address bits 41 through 14
+ * in bits 37 through 10. The older layout keeps the address bits in
+ * place. Both the page walker and the monitor use this decoder.
+ */
+static uint64_t apple_dart_pte_addr(const AppleDARTState* dart, uint64_t pte) {
+    if (dart->t6000_format)
+        return (pte & DART_T6000_PTE_ADDR_MASK) << DART_T6000_PTE_ADDR_SHIFT;
+
+    return pte & dart->page_mask & DART_PTE_ADDR_MASK;
+}
+
+/* DART stores denied accesses. QEMU needs the allowed operations. */
+static IOMMUAccessFlags apple_dart_pte_perm(const AppleDARTState* dart,
+                                            uint64_t              pte) {
+    if (dart->t6000_format)
+        return IOMMU_ACCESS_FLAG(!FIELD_EX64(pte, DART_T6000_PTE, NO_READ),
+                                 !FIELD_EX64(pte, DART_T6000_PTE, NO_WRITE));
+
+    return IOMMU_ACCESS_FLAG(!FIELD_EX32(pte, DART_PTE, NO_READ),
+                             !FIELD_EX32(pte, DART_PTE, NO_WRITE));
+}
+
+/*
+ * Walk one DMA address. The high bits of the I/O page number select
+ * a TTBR. Each of the next two groups indexes a table of 64-bit
+ * entries in guest RAM. Keep the original byte address for the
+ * subpage bounds check at the leaf.
+ */
+static inline uint32_t apple_dart_mapper_ptw(AppleDARTMapperInstance* mapper,
+                                             uint32_t                 sid,
+                                             hwaddr                   addr,
+                                             IOMMUTLBEntry*           entry) {
+    uint64_t        pte;
+    uint64_t        pa;
+    int             level;
+    MemTxResult     res;
+
+    AppleDARTState* dart = mapper->common.dart;
+    uint64_t        iova = addr >> dart->page_shift;
+    uint64_t        idx  = (iova & (dart->l_mask[0])) >> dart->l_shift[0];
+
+
+    if (sid >= DART_MAX_STREAMS              ||
+        (dart->sid_mask & BIT_ULL(sid)) == 0 ||
+        idx >= DART_MAX_TTBR                 ||
+        !FIELD_EX32(mapper->regs.ttbr[sid][idx], DART_TTBR, VALID))
         return FIELD_DP32(FIELD_DP32(0, DART_ERROR_STATUS, FLAG, 1),
-                              DART_ERROR_STATUS, TTBR_INVLD, 1);
-    }
+                          DART_ERROR_STATUS,
+                          TTBR_INVLD,
+                          1);
 
-    pte = mapper->regs.ttbr[sid][idx];
-    pa = (pte & DART_TTBR_MASK) << DART_TTBR_SHIFT;
+    pa = apple_dart_ttbr_addr(dart, mapper->regs.ttbr[sid][idx]);
 
+    /* The first entry points to the next table. The second maps data. */
     for (level = 1; level < 3; level++) {
         idx = (iova & (dart->l_mask[level])) >> dart->l_shift[level];
         pa += 8 * idx;
 
         pte = address_space_ldq(&address_space_memory, pa,
                                 MEMTXATTRS_UNSPECIFIED, &res);
-        if (res != MEMTX_OK) {
+        if (res != MEMTX_OK)
             return FIELD_DP32(FIELD_DP32(0, DART_ERROR_STATUS, FLAG, 1),
-                                  DART_ERROR_STATUS, L2E_INVLD, 1);
-        }
+                              DART_ERROR_STATUS,
+                              L2E_INVLD,
+                              1);
         DPRINTF("%s: level: %d, pa: 0x" HWADDR_FMT_plx " pte: 0x%llx(0x%llx)\n",
                 __func__, level, pa, pte, idx);
 
-        if ((pte & DART_PTE_VALID) == 0) {
+        if ((pte & DART_PTE_VALID) == 0)
             return FIELD_DP32(FIELD_DP32(0, DART_ERROR_STATUS, FLAG, 1),
-                                  DART_ERROR_STATUS, PTE_INVLD, 1);
-        }
+                              DART_ERROR_STATUS,
+                              PTE_INVLD,
+                              1);
 
-        pa = pte & dart->page_mask & DART_PTE_ADDR_MASK;
+        pa = apple_dart_pte_addr(dart, pte);
     }
 
-    tlb_entry->translated_addr = (pte & dart->page_mask & DART_PTE_ADDR_MASK);
-    tlb_entry->perm =
-        IOMMU_ACCESS_FLAG(!FIELD_EX32(pte, DART_PTE, NO_READ),
-                          !FIELD_EX32(pte, DART_PTE, NO_WRITE));
+    if (dart->t6000_format) {
+        uint64_t start  = FIELD_EX64(pte, DART_T6000_PTE, SUBPAGE_START);
+        uint64_t end    = FIELD_EX64(pte, DART_T6000_PTE, SUBPAGE_END);
+        uint64_t offset = addr & dart->page_bits;
+
+        /* Both bounds are inclusive indices of 4 byte words. */
+        if (offset / 4 < start || offset / 4 > end)
+            return R_DART_ERROR_STATUS_FLAG_MASK |
+                   R_DART_ERROR_STATUS_PTE_INVLD_MASK;
+
+        /* Bound a partial-page mapping to the word covered by the check. */
+        if (start || end < dart->page_bits / 4) {
+            /*
+             * Add the word offset to the page base. The mask leaves
+             * only the 2 byte offset bits for QEMU to fill in.
+             */
+            entry->addr_mask = 3;
+            pa              += offset & ~3ULL;
+        }
+    }
+    entry->translated_addr = pa;
+    entry->perm            = apple_dart_pte_perm(dart, pte);
 
     return 0;
 }
 
-static IOMMUTLBEntry apple_dart_mapper_translate(IOMMUMemoryRegion *mr,
-                                                 hwaddr addr,
-                                                 IOMMUAccessFlags flag,
-                                                 int iommu_idx)
-{
-    AppleDARTIOMMUMemoryRegion *iommu =
+static IOMMUTLBEntry apple_dart_mapper_translate(IOMMUMemoryRegion* mr,
+                                                 hwaddr             addr,
+                                                 IOMMUAccessFlags   flag,
+                                                 int                iommu_idx) {
+    AppleDARTIOMMUMemoryRegion* iommu  =
         container_of(mr, AppleDARTIOMMUMemoryRegion, iommu);
-    AppleDARTMapperInstance *mapper = iommu->mapper;
-    AppleDARTState *dart = mapper->common.dart;
-    uint32_t sid = iommu->sid;
-    uint64_t iova;
+
+    AppleDARTMapperInstance*    mapper = iommu->mapper;
+    AppleDARTState*             dart   = mapper->common.dart;
+    uint32_t                    sid    = iommu->sid;
 
     IOMMUTLBEntry entry = {
         .target_as = &address_space_memory,
-        .iova = addr,
+        .iova      = addr,
         .addr_mask = dart->page_bits,
-        .perm = IOMMU_NONE,
+        .perm      = IOMMU_NONE,
     };
 
-    if (FIELD_EX32(qatomic_read(&mapper->regs.tlb_op), DART_TLB_OP, BUSY)) {
+    /* Keep IOMMU_NONE while the guest invalidates cached translations. */
+    if (FIELD_EX32(qatomic_read(&mapper->regs.tlb_op), DART_TLB_OP, BUSY))
         return entry;
-    }
 
     QEMU_LOCK_GUARD(&mapper->common.mutex);
 
+    /*
+     * SID_VALID applies to the incoming stream ID. The remapped ID then
+     * selects the configuration and page tables. Report faults against
+     * the original ID so the driver can identify the requesting device.
+     */
+    if (dart->t6000_format && !(mapper->regs.sid_enabled & BIT(sid)))
+        return entry;
     sid = mapper->regs.sid_remap[sid];
+    if (sid >= DART_MAX_STREAMS)
+        return entry;
 
     // Disabled translation means bypass, not error (?)
     if (FIELD_EX32(mapper->regs.sid_config[sid], DART_SID_CONFIG,
@@ -539,9 +658,7 @@ static IOMMUTLBEntry apple_dart_mapper_translate(IOMMUMemoryRegion *mr,
         goto end;
     }
 
-    iova = addr >> dart->page_shift;
-
-    uint32_t status = apple_dart_mapper_ptw(mapper, sid, iova, &entry);
+    uint32_t status = apple_dart_mapper_ptw(mapper, sid, addr, &entry);
     if (status != 0) {
         mapper->regs.error_address = addr;
         mapper->regs.error_status =
@@ -583,12 +700,12 @@ end:
     return entry;
 }
 
-static void apple_dart_reset(DeviceState *dev)
-{
-    AppleDARTState *dart = APPLE_DART(dev);
-    AppleDARTMapperInstance *mapper;
-    uint32_t i;
-    uint32_t j;
+static void apple_dart_reset(DeviceState* dev) {
+    AppleDARTMapperInstance* mapper;
+    uint32_t                 i;
+    uint32_t                 j;
+
+    AppleDARTState*          dart = APPLE_DART(dev);
 
     for (i = 0; i < dart->num_instances; i++) {
         switch (dart->instances[i]->type) {
@@ -606,12 +723,14 @@ static void apple_dart_reset(DeviceState *dev)
                 mapper->regs.params1, DART_PARAMS1, ACCESS_REGION_PROTECTION,
                 (dart->dart_options & BIT(1)) != 0);
 
-            mapper->regs.params2 =
-                FIELD_DP32(0, DART_PARAMS2, BYPASS_SUPPORT, 1);
+            /* New guest drivers require a hardware configuration lock. */
+            mapper->regs.params2 = dart->t6000_format ?
+                                   R_DART_PARAMS2_LOCK_SUPPORT_MASK :
+                                   R_DART_PARAMS2_BYPASS_SUPPORT_MASK;
 
-            for (j = 0; j < DART_MAX_STREAMS; j++) {
+            /* Stream IDs map to themselves. SID_VALID starts clear. */
+            for (j = 0; j < DART_MAX_STREAMS; j++)
                 mapper->regs.sid_remap[j] = j;
-            }
             break;
         }
         default:
@@ -620,6 +739,7 @@ static void apple_dart_reset(DeviceState *dev)
     }
 }
 
+// TODO
 static void apple_dart_realize(DeviceState *dev, Error **errp)
 {
 }
@@ -664,27 +784,33 @@ IOMMUMemoryRegion *apple_dart_instance_iommu_mr(AppleDARTState *dart,
     return &mapper->iommus[sid]->iommu;
 }
 
-AppleDARTState *apple_dart_from_node(AppleDTNode *node)
-{
-    DeviceState *dev;
-    AppleDARTState *dart;
-    SysBusDevice *sbd;
-    AppleDTProp *prop;
-    uint64_t *reg;
-    uint32_t *instance_data;
-    int i;
+AppleDARTState* apple_dart_from_node(AppleDTNode* node) {
+    DeviceState*    dev;
+    AppleDARTState* dart;
+    SysBusDevice*   sbd;
+    AppleDTProp*    prop;
+    uint64_t*       reg;
+    uint32_t*       instance_data;
+    int             i;
 
-    dev = qdev_new(TYPE_APPLE_DART);
+    dev  = qdev_new(TYPE_APPLE_DART);
     dart = APPLE_DART(dev);
-    sbd = SYS_BUS_DEVICE(dev);
+    sbd  = SYS_BUS_DEVICE(dev);
 
-    dev->id = apple_dt_get_prop_strdup(node, "name", &error_fatal);
+    /*
+     * The device tree's compatible string selects the entry format.
+     * The page size determines which address bits index each table.
+     */
+    dev->id            = apple_dt_get_prop_strdup(node, "name", &error_fatal);
+    dart->t6000_format = g_strcmp0(
+        apple_dt_get_prop_str_or(node, "compatible", "", &error_fatal),
+        "dart,t6000") == 0;
 
-    dart->page_size =
+    dart->page_size  =
         apple_dt_get_prop_u32_or(node, "page-size", 0x1000, &error_fatal);
     dart->page_shift = 31 - clz32(dart->page_size);
-    dart->page_bits = dart->page_size - 1;
-    dart->page_mask = ~dart->page_bits;
+    dart->page_bits  =  dart->page_size - 1;
+    dart->page_mask  = ~dart->page_bits;
 
     switch (dart->page_shift) {
     case 12:
@@ -798,19 +924,28 @@ AppleDARTState *apple_dart_from_node(AppleDTNode *node)
     return dart;
 }
 
-static void apple_dart_dump_pt(Monitor *mon, AppleDARTInstance *instance,
-                               hwaddr iova, const uint64_t *entries, int level,
-                               uint64_t pte)
-{
-    AppleDARTState *dart = instance->dart;
+/*
+ * The monitor shows the page base and leaf permissions. A T6000
+ * entry can further restrict individual words within that page.
+ */
+static void apple_dart_dump_pt(Monitor*           mon,
+                               AppleDARTInstance* instance,
+                               hwaddr             iova,
+                               const uint64_t*    entries,
+                               int                level,
+                               uint64_t           pte) {
+    AppleDARTState* dart = instance->dart;
+
     if (level == 3) {
+        IOMMUAccessFlags perm = apple_dart_pte_perm(dart, pte);
+
         monitor_printf(mon,
                        "\t\t\t0x" HWADDR_FMT_plx " ... 0x" HWADDR_FMT_plx
-                       " -> 0x%llx %c%c\n",
+                       " -> 0x" HWADDR_FMT_plx " %c%c\n",
                        iova << dart->page_shift, (iova + 1) << dart->page_shift,
-                       pte & dart->page_mask & DART_PTE_ADDR_MASK,
-                       FIELD_EX32(pte, DART_PTE, NO_READ) ? '-' : 'r',
-                       FIELD_EX32(pte, DART_PTE, NO_WRITE) ? '-' : 'w');
+                       apple_dart_pte_addr(dart, pte),
+                       (perm & IOMMU_RO) ? 'r' : '-',
+                       (perm & IOMMU_WO) ? 'w' : '-');
         return;
     }
 
@@ -820,21 +955,23 @@ static void apple_dart_dump_pt(Monitor *mon, AppleDARTInstance *instance,
 
         if ((pte2 & DART_PTE_VALID) ||
             ((level == 0) && FIELD_EX32(pte2, DART_TTBR, VALID))) {
-            uint64_t pa = pte2 & dart->page_mask & DART_PTE_ADDR_MASK;
-            if (level == 0) {
-                pa = (pte2 & DART_TTBR_MASK) << DART_TTBR_SHIFT;
-            }
+            uint64_t pa             = level == 0 ?
+                                      apple_dart_ttbr_addr(dart, pte2) :
+                                      apple_dart_pte_addr(dart, pte2);
             uint64_t next_n_entries = 0;
-            if (level < 2) {
+
+            if (level < 2)
                 next_n_entries =
                     (dart->l_mask[level + 1] >> dart->l_shift[level + 1]) + 1;
-            }
-            g_autofree uint64_t *next = g_malloc0(8 * next_n_entries);
-            if (dma_memory_read(&address_space_memory, pa, next,
+
+            g_autofree uint64_t* next = g_malloc0(8 * next_n_entries);
+
+            if (dma_memory_read(&address_space_memory,
+                                pa,
+                                next,
                                 8 * next_n_entries,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK)
                 continue;
-            }
 
             apple_dart_dump_pt(mon, instance,
                                iova | (i << dart->l_shift[level]), next,

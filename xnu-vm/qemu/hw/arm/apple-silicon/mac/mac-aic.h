@@ -18,6 +18,7 @@ typedef enum MacAICVersion {
     MAC_AIC_V1,
     MAC_AIC_V2,
     MAC_AIC_V2_T8112,
+    MAC_AIC_V2_T6020,
     MAC_AIC_V3,
     MAC_AIC_V3_T6030,
     MAC_AIC_V3_T6031,

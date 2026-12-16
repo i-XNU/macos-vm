@@ -49,12 +49,13 @@ typedef struct {
 } AppleSARTRegion;
 
 struct AppleSARTState {
-    SysBusDevice parent_obj;
-    MemoryRegion iomem;
+    SysBusDevice               parent_obj;
+    MemoryRegion               iomem;
     AppleSARTIOMMUMemoryRegion iommu;
-    AppleSARTRegion regions[SART_NUM_REGIONS];
-    uint32_t version;
-    uint32_t reg[0x8000 / sizeof(uint32_t)];
+    AppleSARTRegion            regions[SART_NUM_REGIONS];
+    uint32_t                   version;
+    uint32_t                   reg[0x8000 / sizeof(uint32_t)];
+    bool                       require_regions;
 };
 
 static inline uint32_t sart_get_reg(AppleSARTState *s, uint32_t offset)
@@ -97,15 +98,18 @@ static inline uint64_t sart_get_region_size(AppleSARTState *s, int region)
     }
 }
 
-static inline uint32_t sart_get_region_flags(AppleSARTState *s, int region)
-{
+static inline uint32_t sart_get_region_flags(AppleSARTState* s, int region) {
     g_assert_cmpuint(region, <, SART_NUM_REGIONS);
 
     switch (s->version) {
     case 1:
         return sart_get_reg(s, 0x0 + region * 4) & ~(0x7FFFFULL << 12);
     case 2:
-        return sart_get_reg(s, 0x0 + region * 4) & ~(0xFFFFFFULL << 12);
+        /*
+         * In v2 the low 24 bits hold the page count. Only the high byte
+         * contains flags that can enable the region.
+         */
+        return sart_get_reg(s, 0x0 + region * 4) & 0xFF000000U;
     case 3:
         return sart_get_reg(s, 0x0 + region * 4);
     default:
@@ -114,17 +118,29 @@ static inline uint32_t sart_get_region_flags(AppleSARTState *s, int region)
     }
 }
 
-static void base_reg_write(void *opaque, hwaddr addr, uint64_t data,
-                           unsigned size)
-{
-    AppleSARTState *s = opaque;
-    IOMMUTLBEvent event = { 0 };
+static void base_reg_write(void*    opaque,
+                           hwaddr   addr,
+                           uint64_t data,
+                           unsigned size) {
+    AppleSARTState* s     = opaque;
+    IOMMUTLBEvent   event = { 0 };
 
     DPRINTF("%s: %s @ 0x" HWADDR_FMT_plx " value: 0x" HWADDR_FMT_plx "\n",
             DEVICE(s)->id, __func__, addr, data);
 
+    /*
+     * The device tree can describe a larger window than the register
+     * array. Ignore writes beyond it and return zero on reads.
+     */
+    if (addr >= sizeof(s->reg))
+        return;
+
     s->reg[addr / sizeof(uint32_t)] = (uint32_t)data;
 
+    /*
+     * A region can shrink or move. Notify IOMMU users of the old range
+     * before replacing its bounds so they can drop cached translations.
+     */
     for (int i = 0; i < SART_NUM_REGIONS; i++) {
         if ((sart_get_region_addr(s, i) != s->regions[i].addr) ||
             (sart_get_region_size(s, i) != s->regions[i].size) ||
@@ -147,13 +163,12 @@ static void base_reg_write(void *opaque, hwaddr addr, uint64_t data,
     }
 }
 
-static uint64_t base_reg_read(void *opaque, hwaddr addr, unsigned size)
-{
-    AppleSARTState *s = opaque;
+static uint64_t base_reg_read(void* opaque, hwaddr addr, unsigned size) {
+    AppleSARTState* s = opaque;
 
     DPRINTF("%s: %s @ 0x" HWADDR_FMT_plx "\n", DEVICE(s)->id, __func__, addr);
 
-    return s->reg[addr >> 2];
+    return addr < sizeof(s->reg) ? s->reg[addr >> 2] : 0;
 }
 
 static const MemoryRegionOps base_reg_ops = {
@@ -167,22 +182,30 @@ static const MemoryRegionOps base_reg_ops = {
     .valid.unaligned = false,
 };
 
-static IOMMUTLBEntry apple_sart_translate(IOMMUMemoryRegion *mr, hwaddr addr,
-                                          IOMMUAccessFlags flag, int iommu_idx)
-{
-    AppleSARTIOMMUMemoryRegion *iommu;
-    AppleSARTState *s;
+/*
+ * SART checks a range of physical pages. The address stays the same.
+ * For the Mac ANS instance, access starts disabled and a matching
+ * region with non-zero flags grants read and write access. Other
+ * instances retain their original default permissions.
+ */
+static IOMMUTLBEntry apple_sart_translate(IOMMUMemoryRegion* mr,
+                                          hwaddr             addr,
+                                          IOMMUAccessFlags   flag,
+                                          int                iommu_idx) {
+    AppleSARTIOMMUMemoryRegion* iommu;
+    AppleSARTState*             s;
 
     iommu = APPLE_SART_IOMMU_MEMORY_REGION(mr);
-    s = container_of(iommu, AppleSARTState, iommu);
+    s     = container_of(iommu, AppleSARTState, iommu);
 
     IOMMUTLBEntry entry = {
-        .target_as = &address_space_memory,
-        .iova = addr & ~0xFFF,
+        .target_as       = &address_space_memory,
+        .iova            = addr & ~0xFFF,
         .translated_addr = addr & ~0xFFF,
-        .addr_mask = 0xFFF,
-        .perm = IOMMU_RW,
+        .addr_mask       = 0xFFF,
+        .perm            = s->require_regions ? IOMMU_NONE : IOMMU_RW,
     };
+    /* Region bases and lengths count 4 KiB pages. */
     addr >>= 12;
 
     for (int i = 0; i < SART_NUM_REGIONS; i++) {
@@ -194,6 +217,11 @@ static IOMMUTLBEntry apple_sart_translate(IOMMUMemoryRegion *mr, hwaddr addr,
         }
     }
     return entry;
+}
+
+/* Reset clears the region table but preserves this board policy. */
+void apple_sart_require_regions(SysBusDevice* dev) {
+    APPLE_SART(dev)->require_regions = true;
 }
 
 static void apple_sart_reset(DeviceState *dev)
